@@ -33,6 +33,7 @@ parser.add_argument('--use_sdk', default=True, action='store_true', help="Accept
 parser.add_argument('--bypass_mode', default=0, type=int, help="Enable bypass operations, 0: no bypass, 1: load bypass, 2: store bypass, 3: both load/store bypass, 4: net bypass.", choices=[0, 1, 2, 3, 4])
 parser.add_argument('--ppu_archs', default='ppu_10,ppu_15', type=str, help="Set ppu archs.")
 parser.add_argument('--enable_tests', default=False, action='store_true', help="Enable tests.")
+parser.add_argument('--enable_net_profiler', default=False, action='store_true', help="Enable built-in IB/Socket profiler events.")
 parser.add_argument('--no_tsm', default=False, action='store_true', help="Not using TSM to implement kernels.")
 parser.add_argument('--no_hgtx', default=False, action='store_true', help="Disable hgtx when compiling.")
 parser.add_argument('--no_ext_kernel', default=False, action='store_true', help="Skip building ext-kernel, ext-tuner, and ext-profiler plugins.")
@@ -62,6 +63,9 @@ function build_dir
     fi
     if [[ $TRACE ]]; then
         build_cmd_str="${build_cmd_str} TRACE=1"
+    fi
+    if [[ $ENABLE_NET_PROFILER ]]; then
+        build_cmd_str="${build_cmd_str} NET_PROFILER=1"
     fi
     if [[ $IGNORE_FAIL ]]; then
         build_cmd_str="${build_cmd_str} -i"
