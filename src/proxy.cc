@@ -404,6 +404,8 @@ static ncclResult_t ncclProxyOpToArgs(struct ncclProxyOp* op, struct ncclProxyAr
   args->nsubs = subIndex+1;
   sub->sendbuff = op->sendbuff;
   sub->recvbuff = op->recvbuff;
+  sub->netRegUsed = op->netRegUsed;
+  memcpy(sub->netReg, op->netReg[op->sendrecv], sizeof(sub->netReg));
   sub->eActivationMask = op->eActivationMask;
   sub->taskEventHandle = op->taskEventHandle;
   sub->rank = op->rank;

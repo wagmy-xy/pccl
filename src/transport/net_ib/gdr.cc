@@ -48,7 +48,6 @@ ncclResult_t ncclIbDmaBufSupport(int dev) {
   errno = 0;
   struct ibv_mr* mr = wrap_direct_ibv_reg_dmabuf_mr(pd, 0 /*offset*/, 0 /*len*/, 0 /*iova*/, -1 /*fd*/, 0 /*access*/);
   bool devFail = (errno == EOPNOTSUPP) || (errno == EPROTONOSUPPORT);
-  // An invalid fd should fail, but release an MR if a provider unexpectedly returns one.
   if (mr != NULL) res = wrap_ibv_dereg_mr(mr);
   ncclResult_t deallocResult = wrap_ibv_dealloc_pd(pd);
 

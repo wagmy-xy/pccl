@@ -103,10 +103,24 @@ ncclResult_t ncclTransportTreeConnect(ncclComm_t comm);
 ncclResult_t ncclTransportPatConnect(ncclComm_t comm);
 ncclResult_t ncclTransportFcConnect(ncclComm_t comm);
 
+struct ncclNetRegInfo {
+  uintptr_t addr;
+  size_t size;
+};
+
 ncclResult_t ncclNetDeregBuffer(ncclComm_t comm, struct ncclProxyConnector* proxyConn, void* handle);
+ncclResult_t ncclNetLocalRegisterBuffer(ncclComm_t comm, const void* userbuff, size_t buffSize,
+  struct ncclConnector** peerConns, int nPeers, int* outRegBufFlag, void** outHandle);
+ncclResult_t ncclNetGraphRegisterBuffer(ncclComm_t comm, const void* userbuff, size_t buffSize,
+  struct ncclConnector** peerConns, int nPeers, int* outRegBufFlag, void** outHandle,
+  struct ncclIntruQueue<struct ncclCommCallback, &ncclCommCallback::next>* cleanupQueue,
+  int* nCleanupQueueElts);
 
 ncclResult_t ncclRegisterCollBuffers(ncclComm_t comm, struct ncclTaskColl* info, void* outRegBufSend[NCCL_MAX_LOCAL_RANKS], void* outRegBufRecv[NCCL_MAX_LOCAL_RANKS], struct ncclIntruQueue<struct ncclCommCallback, &ncclCommCallback::next>* cleanupQueue);
 ncclResult_t ncclRegisterP2pIpcBuffer(ncclComm_t comm, void* userbuff, size_t size, int peerRank, int* regFlag, void** regAddr, struct ncclIntruQueue<struct ncclCommCallback, &ncclCommCallback::next>* cleanupQueue);
+ncclResult_t ncclRegisterP2pNetBuffer(ncclComm_t comm, void* userbuff, size_t size, struct ncclConnector* conn,
+  int* regFlag, void** handle,
+  struct ncclIntruQueue<struct ncclCommCallback, &ncclCommCallback::next>* cleanupQueue);
 
 
 #endif

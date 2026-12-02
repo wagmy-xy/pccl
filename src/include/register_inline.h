@@ -15,11 +15,12 @@
 static inline ncclResult_t ncclRegFind(ncclComm_t comm, const void* data, size_t size, struct ncclReg** outReg) {
   struct ncclRegCache* cache = &comm->regCache;
   *outReg = NULL;
+  if (size > UINTPTR_MAX - (uintptr_t)data) return ncclInvalidArgument;
   for (int slot=0; /*true*/; slot++) {
     if (slot == cache->population) return ncclSuccess;
     struct ncclReg *reg = cache->slots[slot];
     if ((uintptr_t)data < reg->begAddr) return ncclSuccess;
-    if ((uintptr_t)data + size <= reg->endAddr) {
+    if ((uintptr_t)data <= reg->endAddr && size <= reg->endAddr - (uintptr_t)data) {
       *outReg = reg;
       return ncclSuccess;
     }

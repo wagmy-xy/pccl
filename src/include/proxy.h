@@ -14,6 +14,7 @@
 #include "socket.h"
 #include "ipcsocket.h"
 #include "pccl_net_internal.h"
+#include "net_reg.h"
 #include <pthread.h>
 #include "p2p.h"
 
@@ -48,6 +49,8 @@ struct ncclProxyOp {
   ncclComm_t perfComm;
   uint8_t* sendbuff;
   uint8_t* recvbuff;
+  bool netRegUsed;
+  struct ncclProxyNetReg netReg[2][2];
 
   // Profiler plugin
   union {
@@ -84,6 +87,8 @@ struct ncclProxySubArgs {
   struct ncclProxyConnection* connection;
   uint8_t* sendbuff;
   uint8_t* recvbuff;
+  bool netRegUsed;
+  struct ncclProxyNetReg netReg[2];
   int channelId;
   int nsteps;
   ssize_t nbytes;
@@ -99,6 +104,8 @@ struct ncclProxySubArgs {
   uint64_t done;
   uint64_t end;
   void* requests[NCCL_STEPS];
+  void* recvPtrs[NCCL_STEPS];
+  void* recvMhandles[NCCL_STEPS];
   uint64_t asyncFlushTicket[NCCL_STEPS]; // async CPU flush: per-step request ticket
   void* profilingEvents[NCCL_STEPS];
 

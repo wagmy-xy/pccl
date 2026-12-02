@@ -311,6 +311,7 @@ ncclResult_t ncclTasksRegAndEnqueue(ncclComm_t comm) {
     struct ncclDevWorkColl devWork = {};
 
     NCCLCHECK(ncclRegisterCollBuffers(comm, task, regBufSend, regBufRecv, &comm->planner.collCleanupQueue));
+    devWork.netRegUsed = (task->regBufType & NCCL_NET_REG_BUFFER) != 0;
     if (task->regBufType & NCCL_IPC_REG_BUFFER) {
       // External kernels consume registration state through pcclExtTaskColl.
       task->regUsed = 1;
@@ -1263,6 +1264,7 @@ static ncclResult_t addP2pToPlan(
   int chunkSize[2];
   int chunkDataSize[2];
   bool ipcRegistered[2] = {false, false};
+  bool netRegistered[2] = {false, false};
   ssize_t llThreshold = ncclParamP2pLLThreshold() >= 0 ? ncclParamP2pLLThreshold() :
                                                          (comm->compCap < 89 ? PCCL_DEFAULT_LL_THRESHOLD : PCCL_DEFAULT_LL_THRESHOLD_PPU0015);
   for (int dir = 0; dir < 2; dir++) { // 0=recv, 1=send
@@ -1298,6 +1300,17 @@ static ncclResult_t addP2pToPlan(
         }
       }
       ipcRegistered[dir] = regFlag ? true : false;
+      if (protocol[dir] == NCCL_PROTO_SIMPLE && network[dir]) {
+        void* handle;
+        NCCLCHECK(ncclRegisterP2pNetBuffer(comm, addrs[dir], bytes[dir], conn, &regFlag,
+          &handle, &plan->cleanupQueue));
+        netRegistered[dir] = regFlag;
+        if (regFlag) {
+          proxyOps[dir].netRegUsed = true;
+          proxyOps[dir].netReg[dir][0] = {
+            (uintptr_t)addrs[dir], (uintptr_t)addrs[dir] + bytes[dir], handle};
+        }
+      }
     }
   }
 
@@ -1319,6 +1332,7 @@ static ncclResult_t addP2pToPlan(
   work->sendChunkSize = chunkSize[1];
   work->sendCount = sendBytes;
   work->sendRegUsed = ipcRegistered[1];
+  work->sendNetRegUsed = netRegistered[1];
   work->sendProtoLL = protoLL[1];
   work->sendRank = sendRank;
   work->recvbuff = recvAddr;
@@ -1326,6 +1340,7 @@ static ncclResult_t addP2pToPlan(
   work->recvCount = recvBytes;
   work->recvRank = recvRank;
   work->recvRegUsed = ipcRegistered[0];
+  work->recvNetRegUsed = netRegistered[0];
   work->recvProtoLL = protoLL[0];
   work->profilerEnabled = ncclProfilerPluginLoaded() && ((p2pTasks[0] ? p2pTasks[0] : p2pTasks[1])->eActivationMask & ncclProfileKernelCh);
 
@@ -1667,6 +1682,18 @@ static ncclResult_t scheduleCollTasksToPlan(ncclComm_t comm, struct ncclKernelPl
         proxyOp.eActivationMask = head->eActivationMask;
         proxyOp.incWorkCounter = true;
         proxyOp.channelId = channelId;
+        proxyOp.netRegUsed = devWork->netRegUsed;
+        if (proxyOp.netRegUsed) {
+          size_t sizes[2] = {
+            ncclTypeSize(head->datatype) * ncclFuncSendCount(head->func, comm->nRanks, head->count),
+            ncclTypeSize(head->datatype) * ncclFuncRecvCount(head->func, comm->nRanks, head->count)
+          };
+          uintptr_t buffs[2] = {(uintptr_t)head->sendbuff, (uintptr_t)head->recvbuff};
+          proxyOp.netReg[0][0] = {};
+          proxyOp.netReg[0][1] = {buffs[1], buffs[1] + sizes[1], head->recvNetHandles[channelId]};
+          proxyOp.netReg[1][0] = {buffs[0], buffs[0] + sizes[0], head->sendNetHandles[channelId]};
+          proxyOp.netReg[1][1] = {buffs[1], buffs[1] + sizes[1], head->srecvNetHandles[channelId]};
+        }
         if (proxyOp.nsteps) {
           proxyOp.opCount = opCount;
           NCCLCHECK(ncclAddProxyOpIfNeeded(comm, &proxyOp));

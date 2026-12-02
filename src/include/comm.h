@@ -96,6 +96,7 @@ struct ncclRecvMem {
       int sizesFifo[NCCL_STEPS];
       int offsFifo[NCCL_STEPS];
       int flush; // For GDRCopy-based flush
+      struct ncclNetRegFifo netRegFifo[NCCL_STEPS];
     };
     char pad4[MEM_ALIGN];
   };

@@ -53,6 +53,9 @@ class PrimitivesSimpleBase {
 
   int group;
   T* direct = NULL;
+  bool netReg = false;
+  bool netRegWork = false;
+  uint64_t netRegStart = 0;
   struct ncclKernelComm* comm;
 
   T** dsts;
@@ -82,7 +85,7 @@ class PrimitivesSimpleBase {
   }
 
   template <int DST, int DIRECTSEND>
-  inline __device__ void waitSend(ssize_t directOffset, int nbytes) {
+  inline __device__ void waitSend(ssize_t directOffset, int nbytes, T* netPtr = nullptr) {
     hangSpins = spins = 0;
     while (connHeadCache + ncclSteps < step + SLICESTEPS) {
       connHeadCache = volatileLoadU64(connHeadPtr);
@@ -94,6 +97,11 @@ class PrimitivesSimpleBase {
 
     if (connOffsFifoPtr) dsts[DST+index] = buff + loadInt(connOffsFifoPtr + (step%NCCL_STEPS))/sizeof(T);
     else dsts[DST+index] = directPtr<DIRECTSEND>(directOffset);
+    if (netReg) {
+      volatile ncclNetRegFifo* fifo = conn->netRegFifo + step%NCCL_STEPS;
+      fifo->addr = nbytes > 0 ? (uintptr_t)netPtr : 0;
+      if (netPtr) dsts[DST+index] = netPtr;
+    }
     step += SLICESTEPS;
   }
 
@@ -104,7 +112,8 @@ class PrimitivesSimpleBase {
       connTailCache = volatileLoadU64(connTailPtr);
       if (checkAbort(comm, spins, abort, hangSpins)) break;
     }
-    if (connOffsFifoPtr) srcs[SRC+index] = buff + loadInt(connOffsFifoPtr + (step%NCCL_STEPS))/sizeof(T);
+    if (netReg) srcs[SRC+index] = (T*)volatileLoadU64(&conn->netRegFifo[step%NCCL_STEPS].addr);
+    else if (connOffsFifoPtr) srcs[SRC+index] = buff + loadInt(connOffsFifoPtr + (step%NCCL_STEPS))/sizeof(T);
     else srcs[SRC+index] = directPtr<DIRECTRECV>(directOffset);
     step += SLICESTEPS;
   }
@@ -121,7 +130,7 @@ class PrimitivesSimpleBase {
 
   template<int SEND>
   __device__ __forceinline__ void memoryFence(int size) {
-    if (SEND && (role & ROLE_POST_SEND) && size > 0 && index == 0) {
+    if (SEND && (role & ROLE_POST_SEND) && index == 0 && (size > 0 || conn->sizesFifo != nullptr)) {
       __ppu_threadfence_system_uncache();
     }
   }
@@ -162,17 +171,31 @@ class PrimitivesSimpleBase {
       int realSize = max(0, min(dataSize, nelem-offset));
       if (tid < nworkers) {
         if (SRC && (role & ROLE_SRC)) srcs[0] = srcPtr+offset;
+        if (RECV && netReg && (role & ROLE_WAIT_RECV)) {
+          volatile ncclNetRegFifo* fifo = conn->netRegFifo + step%NCCL_STEPS;
+          fifo->addr = !SRC && DST && realSize > 0 ? (uintptr_t)(dstPtr+offset) : 0;
+          fifo->size = realSize*sizeof(T);
+          __ppu_threadfence_system_uncache();
+          volatileStoreU64(&fifo->ready, step+SLICESTEPS);
+        }
         if (RECV && (role & ROLE_WAIT_RECV)) static_cast<RealPrimitives*>(this)->template waitRecv<SRC, DIRECTRECV>(directOffset+offset);
         if (DST && (role & ROLE_DST)) dsts[0] = dstPtr+offset;
-        if (SEND && (role & ROLE_WAIT_SEND)) waitSend<DST, DIRECTSEND>(directOffset+offset, realSize*sizeof(T));
+        if (SEND && (role & ROLE_WAIT_SEND)) {
+          T* netPtr = nullptr;
+          if (netReg) {
+            if (DST) netPtr = dstPtr+offset;
+            else if (SRC && !RECV) netPtr = (T*)srcPtr+offset;
+          }
+          waitSend<DST, DIRECTSEND>(directOffset+offset, realSize*sizeof(T), netPtr);
+        }
         if (realSize > 0) {
           subBarrier();
-          if (DIRECTRECV && srcs[0] == dsts[0]) {
+          if ((DIRECTRECV || (netRegWork && RECV && !SRC && DST)) && srcs[0] == dsts[0]) {
             // We can only have one direct receive. Since srcs[0] == dstPtr+offset, skip one copy
-            if (SEND) {
+            if (SEND && !(netRegWork && nsend == 1 && srcs[0] == dsts[DST])) {
               static_cast<RealPrimitives*>(this)->template DirectReduceOrCopyMulti<DIRECTRECV, DIRECTSEND, RECV, SEND, SRC, DST>(postOp, realSize);
             }
-          } else {
+          } else if (!(netRegWork && !RECV && SRC && !DST && nsend == 1 && srcs[0] == dsts[0])) {
             static_cast<RealPrimitives*>(this)->template IndirectReduceOrCopyMulti<DIRECTRECV, DIRECTSEND, RECV, SEND, SRC, DST>(postOp, realSize);
           }
         }
@@ -269,6 +292,8 @@ class PrimitivesSimpleBase {
     }
     if (role & ROLE_WAIT_RECV) {
       buff = (T*)conn->buffs[NCCL_PROTO_SIMPLE];
+      netReg = Proto::Id == NCCL_PROTO_SIMPLE && (conn->direct & NCCL_DIRECT_NIC) &&
+        (P2P ? (p2pWork && p2pWork->recvNetRegUsed) : (collWork && collWork->netRegUsed));
       if (DIRECT && ((P2P ? ((p2pWork != nullptr && p2pWork->recvRegUsed)) : (collWork != nullptr && collWork->recvRegUsed)) && (conn->direct & NCCL_DIRECT_GPU))) {
         hangSpins = spins = 0;
         void **slot = conn->ptrExchange;
@@ -307,6 +332,9 @@ class PrimitivesSimpleBase {
     }
     if (role & ROLE_WAIT_SEND) {
       buff = (T*)conn->buffs[NCCL_PROTO_SIMPLE];
+      netReg = Proto::Id == NCCL_PROTO_SIMPLE && (conn->direct & NCCL_DIRECT_NIC) &&
+        (P2P ? (p2pWork && p2pWork->sendNetRegUsed) : (collWork && collWork->netRegUsed));
+      netRegStart = step;
       if (DIRECT && ((P2P ? ((p2pWork != nullptr && p2pWork->sendRegUsed)) : (collWork != nullptr && collWork->sendRegUsed)) && (conn->direct & NCCL_DIRECT_GPU))) {
         hangSpins = spins = 0;
         void **slot = conn->ptrExchange;
@@ -339,6 +367,9 @@ class PrimitivesSimpleBase {
     srcs((const T**)ptrs[group].srcs), dsts((T**)ptrs[group].dsts), realSizes(ptrs[group].realSizes), group(group),
     totalSendSize(ptrs[group].totalSendSize), ncclSteps(ncclSteps) {
     nthreads = nworkers;
+    netRegWork = Proto::Id == NCCL_PROTO_SIMPLE &&
+      (P2P ? (p2pWork && (p2pWork->sendNetRegUsed || p2pWork->recvNetRegUsed)) :
+        (collWork && collWork->netRegUsed));
     if (mode == primsModeDefault) {
 #ifndef NO_EXTRA_WARP
       // For send operations, we need an extra warp to overlap the threadfence and the copy
@@ -464,6 +495,11 @@ class PrimitivesSimpleBase {
     // Save steps for the next operation
     if (role & (ROLE_POST_SEND|ROLE_POST_RECV))
       volatileStoreU64(reinterpret_cast<volatile uint64_t*>(&conn->step), step);
+    if (netReg && (role & ROLE_WAIT_SEND) && step > netRegStart) {
+      int* size = &conn->sizesFifo[(step-SLICESTEPS)%NCCL_STEPS];
+      hangSpins = spins = 0;
+      while (loadInt(size) != -1 && !checkAbort(comm, spins, abort, hangSpins)) {}
+    }
     barrier();
   }
 };

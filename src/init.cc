@@ -2693,6 +2693,7 @@ static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
     }
   }
 
+  NCCLCHECKGOTO(ncclRegNetCleanup(comm), ret, fail);
   if (savedDevice != commDevice) {
     HGGCCHECKGOTO(hggcSetDevice(savedDevice), ret, fail);
   }
@@ -2940,6 +2941,7 @@ static ncclResult_t commRevokeAsync(struct ncclAsyncJob* job_) {
   NCCLCHECKGOTO(ncclStrongStreamSynchronize(&comm->sharedRes->deviceStream), ret, exit);
   NCCLCHECKGOTO(ncclCommPollEventCallbacks(comm, /*waitSome=*/true), ret, exit);
   NCCLCHECKGOTO(ncclCommPollCallbacks(comm, /*waitSome=*/false), ret, exit);
+  NCCLCHECKGOTO(ncclRegNetCleanup(comm), ret, exit);
   {
     ncclResult_t tmpRet = ncclSuccess;
     if ((tmpRet = ncclProxyStop(comm)) != ncclSuccess) {

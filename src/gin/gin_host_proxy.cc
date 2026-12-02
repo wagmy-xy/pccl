@@ -395,7 +395,6 @@ static ncclResult_t ncclGinProxyRegMrSym(void* ginCtx, void* addr, size_t size, 
         }
       }
     }
-    // Preserve peer-memory fallback when DMA-BUF export is unavailable.
     if (dmabufResult != ncclSuccess) {
       NCCLCHECK(ginBackend->regMrSym(cComm->collComm, addr, size, type, mrFlags, mhandle, ginHandle));
     }

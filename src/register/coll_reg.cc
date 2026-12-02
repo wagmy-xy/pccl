@@ -44,9 +44,67 @@ ncclResult_t ncclRegisterCollBuffers(
   ncclResult_t result = ncclSuccess;
 
   info->regBufType = NCCL_REGULAR_BUFFER;
-  if (!ncclCuMemEnable() && !ncclLegacyCudaRegister()) goto exit;
   if (!(ncclParamLocalRegister() || (comm->planner.persistent && ncclParamGraphRegister()))) goto exit;
-  // Add NVLS/NET handle later
+  if (comm->nRanks > 1 && !info->isExtKernel && info->algorithm == NCCL_ALGO_RING &&
+      info->protocol == NCCL_PROTO_SIMPLE && info->opDev.op == ncclDevSum && info->count &&
+      info->func != ncclFuncReduceScatter && info->func != ncclFuncReduce) {
+    size_t sendbuffSize = ncclTypeSize(info->datatype) * ncclFuncSendCount(info->func, comm->nRanks, info->count);
+    size_t recvbuffSize = ncclTypeSize(info->datatype) * ncclFuncRecvCount(info->func, comm->nRanks, info->count);
+    uintptr_t send = (uintptr_t)info->sendbuff, recv = (uintptr_t)info->recvbuff;
+    if (sendbuffSize > UINTPTR_MAX - send || recvbuffSize > UINTPTR_MAX - recv) return ncclInvalidArgument;
+    if (info->func != ncclFuncAllGather && info->func != ncclFuncBroadcast &&
+        send < recv + recvbuffSize && recv < send + sendbuffSize) goto ipc;
+
+    info->sendNetHandles = ncclMemoryStackAlloc<void*>(&comm->memScoped, comm->nChannels);
+    info->recvNetHandles = ncclMemoryStackAlloc<void*>(&comm->memScoped, comm->nChannels);
+    info->srecvNetHandles = ncclMemoryStackAlloc<void*>(&comm->memScoped, comm->nChannels);
+    struct ncclConnector** sendNetConns =
+      ncclMemoryStackAlloc<struct ncclConnector*>(&comm->memScoped, comm->nChannels);
+    struct ncclConnector** recvNetConns =
+      ncclMemoryStackAlloc<struct ncclConnector*>(&comm->memScoped, comm->nChannels);
+    bool hasSendNetPeer = false, hasRecvNetPeer = false;
+    for (int c = 0; c < comm->nChannels; c++) {
+      struct ncclChannel* channel = comm->channels + c;
+      struct ncclConnector* recvConn = &channel->peers[channel->ring.prev]->recv[0];
+      struct ncclConnector* sendConn = &channel->peers[channel->ring.next]->send[0];
+      if (recvConn->transportComm == &netTransport.recv) {
+        recvNetConns[c] = recvConn;
+        hasRecvNetPeer = true;
+      }
+      if (sendConn->transportComm == &netTransport.send) {
+        sendNetConns[c] = sendConn;
+        hasSendNetPeer = true;
+      }
+    }
+    int regBufFlag = 0;
+    if (comm->planner.persistent && ncclParamGraphRegister()) {
+      if (hasSendNetPeer) {
+        NCCLCHECK(ncclNetGraphRegisterBuffer(comm, info->sendbuff, sendbuffSize, sendNetConns,
+          comm->nChannels, &regBufFlag, info->sendNetHandles, cleanupQueue, &info->nCleanupQueueElts));
+        if (regBufFlag)
+          NCCLCHECK(ncclNetGraphRegisterBuffer(comm, info->recvbuff, recvbuffSize, sendNetConns,
+            comm->nChannels, &regBufFlag, info->srecvNetHandles, cleanupQueue, &info->nCleanupQueueElts));
+      }
+      if ((regBufFlag || !hasSendNetPeer) && hasRecvNetPeer)
+        NCCLCHECK(ncclNetGraphRegisterBuffer(comm, info->recvbuff, recvbuffSize, recvNetConns,
+          comm->nChannels, &regBufFlag, info->recvNetHandles, cleanupQueue, &info->nCleanupQueueElts));
+    }
+    if (!regBufFlag && ncclParamLocalRegister()) {
+      if (hasSendNetPeer) {
+        NCCLCHECK(ncclNetLocalRegisterBuffer(comm, info->sendbuff, sendbuffSize, sendNetConns,
+          comm->nChannels, &regBufFlag, info->sendNetHandles));
+        if (regBufFlag)
+          NCCLCHECK(ncclNetLocalRegisterBuffer(comm, info->recvbuff, recvbuffSize, sendNetConns,
+            comm->nChannels, &regBufFlag, info->srecvNetHandles));
+      }
+      if ((regBufFlag || !hasSendNetPeer) && hasRecvNetPeer)
+        NCCLCHECK(ncclNetLocalRegisterBuffer(comm, info->recvbuff, recvbuffSize, recvNetConns,
+          comm->nChannels, &regBufFlag, info->recvNetHandles));
+    }
+    if (regBufFlag) info->regBufType |= NCCL_NET_REG_BUFFER;
+  }
+ipc:
+  if (!ncclCuMemEnable() && !ncclLegacyCudaRegister()) goto exit;
   // INFO: in nccl, do different peer registration according to algo
   //       in pccl, we do the FC registration.
     // IPC buffer registration
@@ -147,7 +205,7 @@ ncclResult_t ncclRegisterCollBuffers(
       }
     }
     if (regBufFlag) {
-      info->regBufType = NCCL_IPC_REG_BUFFER;
+      info->regBufType |= NCCL_IPC_REG_BUFFER;
     }
   }
 exit:

@@ -12,6 +12,7 @@
 #include "pccl_internal.h"
 #include "bitops.h"
 #include "pccl_common.h"
+#include "net_reg.h"
 #include <stdint.h>
 #include <sys/types.h>
 
@@ -112,6 +113,7 @@ struct ncclConnInfo {
 
   int *sizesFifo;     // Sizes fifo from GPU to proxy
   int *offsFifo;      // Offset fifo from proxy to GPU
+  struct ncclNetRegFifo* netRegFifo;
 
   uint64_t step;      // Keep where we are
   uint64_t llLastCleaning;
@@ -203,6 +205,7 @@ struct alignas(16) ncclDevWorkP2p {
   // Header
   struct ncclKernelComm* comm;
   uint8_t sendRegUsed:1, recvRegUsed:1, sendProtoLL:1, recvProtoLL:1, profilerEnabled:1;
+  uint8_t sendNetRegUsed:1, recvNetRegUsed:1;
 
   const void * sendbuff;
   void * recvbuff;
@@ -224,7 +227,7 @@ struct alignas(16) ncclDevWorkColl {
   uint32_t root;
 
   uint16_t nThreads;
-  uint8_t sendRegUsed:1, recvRegUsed:1, redOpArgIsPtr:1;
+  uint8_t sendRegUsed:1, recvRegUsed:1, redOpArgIsPtr:1, netRegUsed:1;
   uint8_t profilerEnabled:1;
   uint8_t startChannelId;
   uint8_t nChannels;

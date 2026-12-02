@@ -28,6 +28,9 @@ ncclResult_t ncclRegister(ncclComm_t comm, void* data, size_t size, bool isGraph
   NCCLCHECK(CommCheck(comm, "pcclCommRegister", "comm"));
   struct ncclRegCache* cache = &comm->regCache;
   uintptr_t pageSize = cache->pageSize;
+  if (!handle || !data || !size || size > UINTPTR_MAX - (uintptr_t)data ||
+      (uintptr_t)data + size > UINTPTR_MAX - (pageSize - 1)) return ncclInvalidArgument;
+  *handle = nullptr;
   uintptr_t begAddr = (uintptr_t)data & -pageSize;
   uintptr_t endAddr = ((uintptr_t)data + size + pageSize-1) & -pageSize;
 
@@ -37,12 +40,14 @@ ncclResult_t ncclRegister(ncclComm_t comm, void* data, size_t size, bool isGraph
   for (int slot=0; /*true*/; slot++) {
     if ((slot == cache->population) || (begAddr < cache->slots[slot]->begAddr)) {
       if (cache->population == cache->capacity) { // must grow cache
-        cache->capacity = cache->capacity < 32 ? 32 : 2*cache->capacity;
-        NCCLCHECK(ncclRealloc(&cache->slots, cache->population, cache->capacity));
+        int capacity = cache->capacity < 32 ? 32 : 2*cache->capacity;
+        NCCLCHECK(ncclRealloc(&cache->slots, cache->population, capacity));
+        cache->capacity = capacity;
       }
+      struct ncclReg* regSlot;
+      NCCLCHECK(ncclCalloc(&regSlot, 1));
       memmove(cache->slots+slot+1, cache->slots+slot, (cache->population-slot)*sizeof(struct ncclReg*));
-      NCCLCHECK(ncclCalloc(cache->slots+slot, 1));
-      struct ncclReg* regSlot = cache->slots[slot];
+      cache->slots[slot] = regSlot;
       regSlot->begAddr = begAddr;
       regSlot->endAddr = endAddr;
       if (isGraph) regSlot->graphRefs = 1;
@@ -63,7 +68,26 @@ exit:
   return ncclSuccess;
 }
 
+static ncclResult_t regNetCleanup(ncclComm_t comm, struct ncclReg* reg) {
+  while (reg->netHandleHead) {
+    struct ncclRegNetHandles* node = reg->netHandleHead;
+    ncclResult_t ret = ncclNetDeregBuffer(comm, node->proxyConn, node->handle);
+    if (ret != ncclSuccess) WARN("NET: MR %p deregistration failed (%d)", node->handle, ret);
+    reg->netHandleHead = node->next;
+    NCCLCHECK(ncclFree(node));
+  }
+  reg->state &= ~NET_REG_COMPLETE;
+  return ncclSuccess;
+}
+
+ncclResult_t ncclRegNetCleanup(ncclComm_t comm) {
+  for (int i = 0; i < comm->regCache.population; i++)
+    NCCLCHECK(regNetCleanup(comm, comm->regCache.slots[i]));
+  return ncclSuccess;
+}
+
 static ncclResult_t regCleanup(ncclComm_t comm, struct ncclReg* reg) {
+  NCCLCHECK(regNetCleanup(comm, reg));
   if (reg->state & IPC_REG_COMPLETE) {
     for (int i = 0; i < NCCL_MAX_LOCAL_RANKS; ++i)
       if (reg->ipcInfos[i]) {
@@ -87,12 +111,14 @@ ncclResult_t ncclRegCleanup(ncclComm_t comm) {
     NCCLCHECK(ncclFree(reg));
   }
   NCCLCHECK(ncclFree(cache->slots));
+  *cache = {};
   return ncclSuccess;
 }
 
 NCCL_API(ncclResult_t, pcclCommRegister, const ncclComm_t comm, void* buff, size_t size, void** handle);
 ncclResult_t pcclCommRegister(const ncclComm_t comm, void* buff, size_t size, void** handle) {
   INFO_CALL("PCCL API: pcclCommRegister(comm=%p, buff=%p, size=%zu, handle=%p)", comm, buff, size, handle);
+  if (!handle) return ncclInvalidArgument;
   if (!ncclParamLocalRegister())
     *handle = NULL;
   else
@@ -110,24 +136,31 @@ static ncclResult_t commDeregister(ncclComm_t comm, bool isGraph, struct ncclReg
   struct ncclRegCache* cache = &comm->regCache;
   int slot;
   int saveDev;
+  ncclResult_t ret = ncclSuccess;
   if (reg == NULL) goto exit;
   HGGCCHECK(hggcGetDevice(&saveDev));
   HGGCCHECK(hggcSetDevice(comm->hggcDev));
   for (slot = 0; slot < cache->population && cache->slots[slot] != reg; slot++);
   if (slot == cache->population) {
     WARN("Deregister: Could not find handle");
-    return ncclInvalidUsage;
+    ret = ncclInvalidUsage;
+    goto restore;
+  }
+  if ((isGraph ? reg->graphRefs : reg->localRefs) == 0) {
+    ret = ncclInvalidUsage;
+    goto restore;
   }
   if (isGraph) --reg->graphRefs;
   else --reg->localRefs;
-  if (reg->localRefs || reg->graphRefs) return ncclSuccess;
-  NCCLCHECK(regCleanup(comm, reg));
-  NCCLCHECK(ncclFree(reg));
+  if (reg->localRefs || reg->graphRefs) goto restore;
+  NCCLCHECKGOTO(regCleanup(comm, reg), ret, restore);
+  NCCLCHECKGOTO(ncclFree(reg), ret, restore);
   memmove(cache->slots + slot, cache->slots + slot + 1, (cache->population - slot - 1) * sizeof(struct ncclReg*));
   cache->population -= 1;
+restore:
   HGGCCHECK(hggcSetDevice(saveDev));
 exit:
-  return ncclSuccess;
+  return ret;
 }
 
 NCCL_API(ncclResult_t, pcclCommDeregister, const ncclComm_t comm, void* handle);

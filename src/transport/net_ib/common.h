@@ -81,7 +81,7 @@ struct ncclIbDev {
     int pdRefs;
     std::mutex mutex;
     struct ncclIbMrCache mrCache;
-    // Protected by mutex: -1 = not probed, 0 = unsupported, 1 = supported.
+    // -1 = not probed, 0 = probed and unsupported, 1 = probed and supported.
     int dmaBufSupported;
 };
 
