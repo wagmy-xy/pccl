@@ -11,7 +11,8 @@ include ../makefiles/version.mk
 
 ##### src files
 SRCDIR ?= $(abspath .)
-INCEXPORTS  := pccl.h pccl_device.h \
+INCEXPORTS  := pccl.h pccl_device.h pccl_net.h pccl_common.h \
+	$(patsubst include/%,%,$(wildcard include/plugin/net/*.h)) \
 	$(patsubst include/%,%,$(wildcard include/pccl_device/*.h include/pccl_device/*/*.h include/pccl_device/*/*/*.h))
 LIBSRCFILES := $(filter-out ce_coll_oki.cc,$(wildcard *.cc)) \
                $(wildcard graph/*.cc) \
@@ -25,6 +26,7 @@ LIBSRCFILES := $(filter-out ce_coll_oki.cc,$(wildcard *.cc)) \
                $(wildcard scheduler/*.cc) \
                $(wildcard plugin/*.cc) \
                $(wildcard plugin/profiler/*.cc) \
+               $(wildcard plugin/net/*.cc) \
                $(filter-out ras/client.cc ras/offline_dump.cc,$(wildcard ras/*.cc)) \
                $(wildcard pccl_device/*.cc) \
                $(wildcard gin/*.cc) \
@@ -220,6 +222,10 @@ $(INCDIR)/pccl_%.h : $(SRCDIR)/include/pccl_%.h
 
 	@printf "Grabbing   %-35s > %s\n" $< $@
 	mkdir -p $(INCDIR)
+	install -m 644 $< $@
+
+$(INCDIR)/plugin/net/%.h : $(SRCDIR)/include/plugin/net/%.h
+	@mkdir -p $(dir $@)
 	install -m 644 $< $@
 
 $(INCDIR)/pccl_device/%.h : $(SRCDIR)/include/pccl_device/%.h

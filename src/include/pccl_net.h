@@ -12,11 +12,18 @@
 #include "pccl.h"
 #include "pccl_common.h"
 #include <stdint.h>
+#include <stddef.h>
+#include "pccl_device/net_device.h"
 
-#define PCCL_NET_HANDLE_MAXSIZE 64
+#define PCCL_NET_HANDLE_MAXSIZE 128
+#define PCCL_MAX_NET_SIZE_BYTES (1ULL << 40)
+#define PCCL_NET_OPTIONAL_RECV_COMPLETION 0x1
+#define PCCL_MAX_NET_SIZE (1UL << 30)
+#define PCCL_MAX_COLLNET_SIZE (1UL << 29)
 
 #define PCCL_PTR_HOST 0x1
 #define PCCL_PTR_HGGC 0x2
+#define PCCL_PTR_DMABUF 0x4
 
 // Maximum number of requests per comm object
 #define PCCL_NET_MAX_REQUESTS 8
@@ -81,9 +88,22 @@ typedef struct {
   pcclResult_t (*closeListen)(void* listenComm);
 } pcclNet_v6_t;
 
-typedef pcclNet_v6_t pcclNet_t;
+typedef pcclResult_t (*pcclProfilerCallback_t)(void** eHandle, int type, void* pHandle,
+                                              int64_t pluginId, void* extData);
 
-#define PCCL_PLUGIN_SYMBOL pcclNetPlugin_v6
+#include "plugin/net/net_v7.h"
+#include "plugin/net/net_v8.h"
+#include "plugin/net/net_v9.h"
+#include "plugin/net/net_v10.h"
+
+typedef pcclNet_v10_t pcclNet_t;
+typedef pcclNetProperties_v10_t pcclNetProperties_t;
+typedef pcclNetVDeviceProps_v10_t pcclNetVDeviceProps_t;
+typedef pcclNetCommConfig_v10_t pcclNetCommConfig_t;
+
+#define PCCL_NET_MAX_DEVS_PER_NIC PCCL_NET_MAX_DEVS_PER_NIC_V10
+#define PCCL_NET_PLUGIN_SYMBOL pcclNetPlugin_v10
+#define PCCL_PLUGIN_SYMBOL PCCL_NET_PLUGIN_SYMBOL
 
 typedef struct {
   // Name of the collective network (mainly for logs)
