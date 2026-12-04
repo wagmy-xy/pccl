@@ -572,9 +572,9 @@ static ncclResult_t commFree(ncclComm_t comm) {
   NCCLCHECK(ncclHggcHostFree(comm->profiler.workStarted));
   NCCLCHECK(ncclHggcHostFree(comm->profiler.workCompleted));
 
-  // Release the per-comm net plugin reference taken in commAlloc; skip comms
-  // that failed before the reference was taken to keep load/unload paired.
-  if (comm->netPluginRetained) NCCLCHECK(ncclNetFinalize(comm));
+  // The Net context remains live until all shared proxy connections are closed.
+  // A negative count means shared-resource initialization failed before refCount was set.
+  if (comm->netPluginRetained && sharedResRefCount <= 0) NCCLCHECK(ncclNetFinalize(comm));
   if (hasSharedRes && sharedResRefCount == 0) {
     NCCLCHECK(ncclGinFinalize(comm));
   }
@@ -640,15 +640,12 @@ static ncclResult_t commAlloc(ncclComm_t comm, ncclComm_t parentComm, int ndev, 
   comm->rank = comm->hostDevComm.comm.rank = rank;
   comm->nRanks = comm->hostDevComm.comm.nRanks = ndev;
   HGGCCHECK(hggcGetDevice(&comm->hggcDev));
-  NCCLCHECK(ncclNetInit(comm));
-  INFO(NCCL_INIT, "Using network %s", comm->ncclNet->name);
-  if (parentComm && parentComm->shareResources && parentComm->ncclNet != comm->ncclNet) {
-    WARN("Split shares resources, but parent comm netName %s is different from child comm netName %s",
-         parentComm->ncclNet->name, comm->ncclNet->name);
-    ncclResult_t ret = ncclInvalidUsage;
-    NCCLCHECKIGNORE(ncclNetFinalize(comm), ret);
-    return ret;
+  if (parentComm && parentComm->shareResources) {
+    NCCLCHECK(ncclNetInitFromParent(comm, parentComm));
+  } else {
+    NCCLCHECK(ncclNetInit(comm));
   }
+  INFO(NCCL_INIT, "Using network %s", comm->ncclNet->name);
   if (ncclEicNet(comm->ncclNet)) {
     NCCLCHECK(nccl_u2mm_init());
     comm->useU2mmHost = nccl_use_u2mm_host;
@@ -731,6 +728,7 @@ static ncclResult_t commAlloc(ncclComm_t comm, ncclComm_t parentComm, int ndev, 
   } else {
     comm->sharedRes = parentComm->sharedRes;
     ncclAtomicRefCountIncrement(&parentComm->sharedRes->refCount);
+    comm->netPluginRetained = parentComm->netPluginRetained;
     NCCLCHECK(ncclGinInitFromParent(comm, parentComm));
   }
 
@@ -1755,7 +1753,7 @@ static ncclResult_t initTransportsRank(ncclComm_t comm, ncclComm_t parent, uint6
     NCCLCHECKGOTO(ncclProxyCallBlocking(comm, &proxyConn, ncclProxyMsgSharedInit, &comm->p2pnChannels, sizeof(int), NULL, 0), res, fail);
 
     // Then to remote ones when using PXN
-    if (ncclPxnDisable(comm) == 0) {
+    if (ncclParamPxnDisable() == 0) {
       int nranks;
       NCCLCHECKGOTO(ncclTopoGetPxnRanks(comm, &pxnPeers, &nranks), res, fail);
       for (int r=0; r<nranks; r++) {
