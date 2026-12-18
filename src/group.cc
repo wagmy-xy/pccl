@@ -378,6 +378,10 @@ static void groupCleanup(ncclComm_t* groupCommHeadPtr, struct ncclIntruQueue<str
           }
         }
 
+        while (!ncclIntruQueueEmpty(&comm->planner.collCleanupQueue)) {
+          struct ncclCommCallback* cb = ncclIntruQueueDequeue(&comm->planner.collCleanupQueue);
+          NCCLCHECKIGNORE(cb->fn(comm, cb), error);
+        }
         { // Reset comm->planner to empty.
           ncclKernelPlanner::Peer* tmp = comm->planner.peers;
           ncclIntruQueue<struct ncclTaskRma, &ncclTaskRma::next>* tmpRmaQueues = comm->planner.rmaTaskQueues;

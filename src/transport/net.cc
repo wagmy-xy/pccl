@@ -16,6 +16,7 @@
 #include "shm.h"
 #include "p2p.h"
 #include "profiler.h"
+#include <limits.h>
 
 // EIC plugins resolve these variables with dlsym.
 __attribute__((visibility("default"))) int nccl_use_u2mm_host = 0;
@@ -301,6 +302,7 @@ static ncclResult_t recvSetup(ncclComm_t comm, struct ncclTopoGraph* graph, stru
   int64_t netId;
   NCCLCHECK(ncclTopoGetNetDev(comm, myInfo->rank, graph, channelId, myInfo->rank, &netId, &req.netDev, NULL));
   NCCLCHECK(ncclTopoCheckGdr(comm->topo, myInfo->rank, netId, 0, &req.useGdr, false));
+  recv->conn.direct |= req.useGdr ? NCCL_DIRECT_NIC : 0;
 
   // We don't support PXN on receive yet
   NCCLCHECK(ncclProxyConnect(comm, TRANSPORT_NET, 0, myInfo->rank, &recv->proxyConn));
@@ -1044,6 +1046,7 @@ static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, str
 
   resources->sendMem = (struct ncclSendMem*) NCCL_NET_MAP_GET_POINTER(map, cpu, sendMem);
   resources->recvMem = (struct ncclRecvMem*) NCCL_NET_MAP_GET_POINTER(map, cpu, recvMem);
+  for (int i = 0; i < NCCL_STEPS; i++) resources->recvMem->sizesFifo[i] = -1;
 
   for (int p=0; p<NCCL_NUM_PROTOCOLS; p++) {
     resources->buffers[p] = NCCL_NET_MAP_GET_POINTER(map, cpu, buffs[p]);
@@ -1063,6 +1066,61 @@ static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, str
   return ncclSuccess;
 }
 
+static ncclResult_t netProxyRegBuffer(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState,
+    void* reqBuff, int reqSize, void* respBuff, int respSize, int* done) {
+  *done = 1;
+  if (reqSize != sizeof(struct netRegInfo) || respSize != sizeof(void*)) return ncclInternalError;
+  *(void**)respBuff = nullptr;
+  auto* send = (struct sendResources*)connection->transportResources;
+  auto* recv = (struct recvResources*)connection->transportResources;
+  if (!connection->sameProcess || !(connection->send ? send->useGdr : recv->useGdr)) return ncclSuccess;
+  auto* info = (struct netRegInfo*)reqBuff;
+  // The NET plugin ABI takes an int size. Fall back to staging for larger registrations.
+  if (info->size > INT_MAX) return ncclSuccess;
+  void* netComm = connection->send ? send->netSendComm : recv->netRecvComm;
+  struct proxyMemHandle* reg;
+  NCCLCHECK(ncclCalloc(&reg, 1));
+  ncclResult_t ret = proxyState->ncclNet->regMr(netComm, (void*)info->buffer, (int)info->size,
+                                               NCCL_PTR_HGGC, &reg->handle);
+  if (ret == ncclSuccess && reg->handle) {
+    ncclIntruQueueEnqueue(&connection->proxyMemHandleQueue, reg);
+    *(void**)respBuff = reg->handle;
+  } else {
+    NCCLCHECK(ncclFree(reg));
+  }
+  return ncclSuccess;
+}
+
+static ncclResult_t netProxyDeregBuffer(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState,
+    void* reqBuff, int reqSize, int* done) {
+  *done = 1;
+  if (reqSize != sizeof(void*)) return ncclInternalError;
+  void* netComm = connection->send ? ((struct sendResources*)connection->transportResources)->netSendComm
+                                   : ((struct recvResources*)connection->transportResources)->netRecvComm;
+  struct proxyMemHandle key = {*(void**)reqBuff, nullptr};
+  auto* reg = ncclIntruQueueDelete(&connection->proxyMemHandleQueue, &key,
+    +[](proxyMemHandle* a, proxyMemHandle* b) { return a->handle == b->handle; });
+  if (!reg) return ncclInvalidUsage;
+  ncclResult_t ret = proxyState->ncclNet->deregMr(netComm, reg->handle);
+  if (ret != ncclSuccess) {
+    ncclIntruQueueEnqueue(&connection->proxyMemHandleQueue, reg);
+    return ret;
+  }
+  return ncclFree(reg);
+}
+
+static ncclResult_t netProxyCleanupRegistrations(struct ncclProxyConnection* connection,
+    struct ncclProxyState* proxyState, void* netComm) {
+  while (!ncclIntruQueueEmpty(&connection->proxyMemHandleQueue)) {
+    auto* reg = ncclIntruQueueDequeue(&connection->proxyMemHandleQueue);
+    if (proxyState->ncclNet->deregMr(netComm, reg->handle) != ncclSuccess) {
+      WARN("NET: failed to deregister buffer handle %p during proxy cleanup", reg->handle);
+    }
+    NCCLCHECK(ncclFree(reg));
+  }
+  return ncclSuccess;
+}
+
 static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState) {
   struct sendResources* resources = (struct sendResources*)(connection->transportResources);
   if (connection->state == connSharedInitialized) { // NVB Preconnect or unused p2p conn for coll
@@ -1074,6 +1132,7 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
   if (resources) NCCLCHECK(closeSendHeadMapping(resources));
 
   if (connection->state == connConnected) {
+    NCCLVERIFY(netProxyCleanupRegistrations(connection, proxyState, resources->netSendComm));
     for (int p=0; p<NCCL_NUM_PROTOCOLS; p++) {
       if (p > NCCL_PROTO_SIMPLE) break;
       if (resources->buffers[p]) {
@@ -1124,6 +1183,7 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
   }
 
   if (connection->state == connConnected) {
+    NCCLVERIFY(netProxyCleanupRegistrations(connection, proxyState, resources->netRecvComm));
     for (int p=0; p<NCCL_NUM_PROTOCOLS; p++) {
       if (p > NCCL_PROTO_SIMPLE) break;
       if (resources->buffers[p]) {
@@ -1167,6 +1227,51 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
 
 static_assert(NCCL_STEPS <= NCCL_NET_MAX_REQUESTS, "Not enough net requests to cover for steps");
 
+// Mirror the SIMPLE kernel's interleaved channels, rotated ring and tail alignment.
+// Each proxy sub owns its P2P stride. Grouped operations can have different sizes.
+static char* getNetRegBuffer(const ncclProxyArgs* args, const ncclProxySubArgs* sub,
+    uint64_t step, bool send, int* size, void** mhandle) {
+  *mhandle = send ? sub->sendMhandle : sub->recvMhandle;
+  if (args->pattern == ncclPatternSend || args->pattern == ncclPatternRecv) {
+    size_t offset = step * sub->chunkSize;
+    *size = std::min<size_t>(sub->chunkSize, sub->nbytes - offset);
+    return (char*)(send ? sub->sendbuff : sub->recvbuff) + offset;
+  }
+
+  const RingAlgorithm& ring = sub->ringAlgo;
+  bool allReduce = args->pattern == ncclPatternRingTwice;
+  bool allGather = args->pattern == ncclPatternRing;
+  int stages = allReduce ? 2*(ring.nRanks-1) : allGather ? ring.nRanks-1 : 1;
+  uint64_t chunk = step / args->chunkSteps;
+  int stage = chunk % stages;
+  int slice = (step % args->chunkSteps) / args->sliceSteps;
+  int slicesPerChunk = args->chunkSteps / args->sliceSteps;
+  int chunksPerChannel = allReduce ? ring.nRanks : 1;
+  int chunksPerLoop = ring.nChannels * chunksPerChannel;
+  size_t chunkSize = sub->chunkSize / ring.elemSize;
+  size_t gridOffset = (chunk / stages) * chunksPerLoop * chunkSize;
+  size_t realChunkSize = std::min(chunkSize, DIVUP(ring.count-gridOffset, chunksPerLoop));
+  ALIGN_SIZE(realChunkSize, ring.alignment);
+  size_t offset = gridOffset + ring.bid * chunksPerChannel * realChunkSize;
+  if (allReduce) {
+    int index = (2*ring.nRanks - 1 - stage - !send) % ring.nRanks;
+    offset += ring.userRanks[index] * realChunkSize;
+  }
+  size_t nelem = offset < ring.count ? std::min(realChunkSize, ring.count-offset) : 0;
+  size_t sliceSize = std::max(DIVUP(nelem, 16*slicesPerChunk)*16, chunkSize/slicesPerChunk/32);
+  size_t sliceOffset = slice * sliceSize;
+  if (sliceOffset >= nelem) {
+    *size = 0;
+    return (char*)(send ? sub->sendbuff : sub->recvbuff);
+  }
+  *size = std::min(sliceSize, nelem-sliceOffset) * ring.elemSize;
+  offset += sliceOffset;
+  if (send && stage == 0) return (char*)sub->sendbuff + offset * ring.elemSize;
+  if (allGather) offset += ring.userRanks[ring.nRanks-stage-!send] * ring.count;
+  if (send) *mhandle = ring.srecvMhandle;
+  return (char*)sub->recvbuff + offset * ring.elemSize;
+}
+
 static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct ncclProxyArgs* args) {
   if (args->state == ncclProxyOpReady) {
     for (int s = 0; s < args->nsubs; s++) {
@@ -1204,11 +1309,13 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
         pcclAsysProxyProfilingRecord(args, s, postedStepId, ncclProxyProfileBegin);
         int buffSlot = (sub->base + sub->posted) % NCCL_STEPS;
         if (resources->shared) {
-          int sharedBuffSlot = sub->posted % maxDepth;
-          int offset;
-          NCCLCHECK(sharedBuffersGet(proxyState, sub->channelId, sharedBuffSlot * args->nsubs + s, &offset, NULL));
-          resources->recvMem->offsFifo[buffSlot] = offset;
-          __sync_synchronize();
+          if (!sub->reg) {
+            int sharedBuffSlot = sub->posted % maxDepth;
+            int offset;
+            NCCLCHECK(sharedBuffersGet(proxyState, sub->channelId, sharedBuffSlot * args->nsubs + s, &offset, NULL));
+            resources->recvMem->offsFifo[buffSlot] = offset;
+            __sync_synchronize();
+          }
           volatile uint64_t* sendHead = resources->gdcSync ? resources->gdcSync : &resources->sendMem->head;
           sub->posted += args->sliceSteps;
           *sendHead = sub->base + sub->posted - NCCL_STEPS;
@@ -1231,7 +1338,14 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
           // We have something to receive, let's check if it's completely ready.
           int size = sizesFifo[buffSlot];
           bool shared = (p == NCCL_PROTO_SIMPLE || p == NCCL_PROTO_SIMPLE_BULK) && resources->shared;
-          char* buff = shared ? localBuff + resources->recvMem->offsFifo[buffSlot] : localBuff + buffSlot * stepSize;
+          char* buff;
+          if (sub->reg) {
+            int expected;
+            buff = getNetRegBuffer(args, sub, sub->transmitted, true, &expected, &mhandle);
+            if (size != expected) return ncclInternalError;
+          } else {
+            buff = shared ? localBuff + resources->recvMem->offsFifo[buffSlot] : localBuff + buffSlot * stepSize;
+          }
           int ready = 1;
 #if !defined(STORE_BYPASS)
           if (p == NCCL_PROTO_LL128) {
@@ -1272,9 +1386,7 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
             if (sub->requests[buffSlot] != NULL) {
               TRACE(NCCL_NET, "sendProxy [%ld/%d/%d] Isend posted, req %p, buff %p, size %d, proto %d, myRank %d, channelId %d",
                 sub->transmitted, buffSlot, sub->nsteps, sub->requests[buffSlot], buff, size, p, proxyState->tpRank, sub->channelId);
-              sizesFifo[buffSlot] = -1;
               pcclAsysProxyProfilingRecord(args, s, sub->transmitted, ncclProxyProfileSendWait);
-              __sync_synchronize();
               sub->transmitted += args->sliceSteps;
               ncclProfilerRecordProxyStepEventState(s, args, transmittedStepId, ncclProfilerProxyStepSendWait);
               args->idle = 0;
@@ -1296,6 +1408,9 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
         NCCLCHECK(proxyState->ncclNet->test(sub->requests[buffSlot], &done, NULL));
 #endif
         if (done) {
+          volatile int* sizesFifo = resources->recvMem->sizesFifo;
+          sizesFifo[buffSlot] = -1;
+          __sync_synchronize();
           TRACE(NCCL_NET, "sendProxy [%ld/%d/%d] request %p done", sub->done, buffSlot, sub->nsteps, sub->requests[buffSlot]);
           pcclAsysProxyProfilingRecord(args, s, sub->done, ncclProxyProfileEnd);
           sub->done += args->sliceSteps;
@@ -1378,29 +1493,35 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
 
       for (int i = 0; i < subGroup->groupSize; i++) {
         struct ncclProxySubArgs* sub = subGroup + i;
-        int postedStepId = sub->posted;
         if (sub->posted < sub->nsteps) {
           if (sub->posted >= sub->done + maxDepth) { subCount = 0; break; }
+          struct recvResources* resources = (struct recvResources*)sub->connection->transportResources;
+          int buffSlot = (sub->base + sub->posted) % NCCL_STEPS;
+          if (sub->reg && !sub->regBufferReady) {
+            volatile int* sizesFifo = resources->recvMem->sizesFifo;
+            if (sizesFifo[buffSlot] == -1) { subCount = 0; break; }
+            sizesFifo[buffSlot] = -1;
+            sub->regBufferReady = true;
+          }
+          int postedStepId = sub->posted;
           ncclProfilerStartRecvProxyStepEvent(s + i, args, postedStepId);
           pcclAsysProxyProfilingRecord(args, s + i, postedStepId, ncclProxyProfileBegin);
-          struct recvResources* resources = (struct recvResources*) (sub->connection->transportResources);
-          int stepSize = resources->buffSizes[p] / NCCL_STEPS;
-          char* localBuff = NCCL_NET_MAP_GET_POINTER(&resources->map, cpu, buffs[p]);
-          int buffSlot = (sub->base + sub->posted) % NCCL_STEPS;
-          volatile int* offsFifo = (volatile int*)resources->recvMem->offsFifo;
-          if ((p == NCCL_PROTO_SIMPLE || p == NCCL_PROTO_SIMPLE_BULK) && resources->shared) {
-            int sharedBuffSlot = sub->posted % maxDepth;
-            int offset;
-            NCCLCHECK(sharedBuffersGet(proxyState, sub->channelId, sharedBuffSlot * args->nsubs + s + i, &offset, sizes + subCount));
-            offsFifo[buffSlot] = offset;
-            ptrs[subCount] = localBuff + offset;
+          if (sub->reg) {
+            ptrs[subCount] = getNetRegBuffer(args, sub, sub->posted, false, sizes + subCount, mhandles + subCount);
           } else {
-            ptrs[subCount] = localBuff + buffSlot * stepSize;
+            int stepSize = resources->buffSizes[p] / NCCL_STEPS;
+            int offset = buffSlot * stepSize;
             sizes[subCount] = stepSize * args->sliceSteps;
+            if ((p == NCCL_PROTO_SIMPLE || p == NCCL_PROTO_SIMPLE_BULK) && resources->shared) {
+              int sharedBuffSlot = sub->posted % maxDepth;
+              NCCLCHECK(sharedBuffersGet(proxyState, sub->channelId, sharedBuffSlot * args->nsubs + s + i, &offset, sizes + subCount));
+              resources->recvMem->offsFifo[buffSlot] = offset;
+            }
+            ptrs[subCount] = resources->buffers[p] + offset;
+            if (sub->nbytes < sizes[subCount]) sizes[subCount] = sub->nbytes;
+            mhandles[subCount] = resources->mhandles[p];
           }
-          if (sub->nbytes < sizes[subCount]) sizes[subCount] = sub->nbytes;
           tags[subCount] = resources->tpRemoteRank;
-          mhandles[subCount] = resources->mhandles[p];
           subCount++;
         }
       }
@@ -1418,14 +1539,19 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
         NCCLCHECK(proxyState->ncclNet->irecv(resources->netRecvComm, subCount, ptrs, sizes, tags, mhandles, requestPtr));
 #endif
         if (*requestPtr) {
+          int postedIndex = 0;
           for (int i = 0; i < subGroup->groupSize; i++) {
             struct ncclProxySubArgs* sub = subGroup + i;
             int postedStepId = sub->posted;
-            TRACE(NCCL_NET, "recvProxy [%ld/%ld/%d] Irecv posted, buff %p, size %ld, myRank %d, channelId %d",
-              sub->posted, (sub->base + sub->posted) % NCCL_STEPS, sub->nsteps, ptrs[i], sizes[i], proxyState->tpRank, sub->channelId);
+            if (sub->posted < sub->nsteps) {
+              TRACE(NCCL_NET, "recvProxy [%ld/%ld/%d] Irecv posted, buff %p, size %d, myRank %d, channelId %d",
+                sub->posted, (sub->base + sub->posted) % NCCL_STEPS, sub->nsteps,
+                ptrs[postedIndex], sizes[postedIndex], proxyState->tpRank, sub->channelId);
+              postedIndex++;
+              ncclProfilerRecordProxyStepEventState(s + i, args, postedStepId, ncclProfilerProxyStepRecvWait);
+              pcclAsysProxyProfilingRecord(args, s + i, postedStepId, ncclProxyProfileRecvWait);
+            }
             sub->posted += args->sliceSteps;
-            ncclProfilerRecordProxyStepEventState(s + i, args, postedStepId, ncclProfilerProxyStepRecvWait);
-            pcclAsysProxyProfilingRecord(args, s + i, postedStepId, ncclProxyProfileRecvWait);
           }
           args->idle = 0;
         }
@@ -1459,14 +1585,13 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
             struct ncclProxySubArgs* sub = subGroup + i;
             int receivedStepId = sub->received;
             int buffSlot = (sub->base + sub->received) % NCCL_STEPS;
-            struct recvResources* resources = (struct recvResources*) (subGroup->connection->transportResources);
+            struct recvResources* resources = (struct recvResources*) (sub->connection->transportResources);
             volatile int* sizesFifo = resources->recvMem->sizesFifo;
-            sizesFifo[buffSlot] = -1;
+            if (!sub->reg && step < sub->nsteps) sizesFifo[buffSlot] = -1;
             sub->received += args->sliceSteps;
-            ncclProfilerRecordProxyStepEventState(s + i, args, receivedStepId, ncclProfilerProxyStepRecvFlushWait);
-            pcclAsysProxyProfilingRecord(args, s + i, receivedStepId, ncclProxyProfileRecvFlushWait);
             if (step < sub->nsteps) {
-              struct recvResources* resources = (struct recvResources*) (sub->connection->transportResources);
+              ncclProfilerRecordProxyStepEventState(s + i, args, receivedStepId, ncclProfilerProxyStepRecvFlushWait);
+              pcclAsysProxyProfilingRecord(args, s + i, receivedStepId, ncclProxyProfileRecvFlushWait);
               needFlush |= resources->useGdr;
             }
           }
@@ -1502,16 +1627,16 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
               for (int i = 0; i < subGroup->groupSize; i++) {
                 struct ncclProxySubArgs* sub = subGroup + i;
                 if (step < sub->nsteps) {
-                  struct recvResources* resources = (struct recvResources*) (sub->connection->transportResources);
-                  int stepSize = resources->buffSizes[p] / NCCL_STEPS;
-                  char* localBuff = NCCL_NET_MAP_GET_POINTER(&resources->map, cpu, buffs[p]);
-                  int buffSlot = (sub->base + sub->posted - args->sliceSteps) % NCCL_STEPS;
-                  if (resources->shared) {
-                    ptrs[subCount] = localBuff + resources->recvMem->offsFifo[buffSlot];
+                  if (sub->reg) {
+                    int size;
+                    ptrs[subCount] = getNetRegBuffer(args, sub, step, false, &size, mhandles + subCount);
                   } else {
-                    ptrs[subCount] = localBuff + buffSlot * stepSize;
+                    struct recvResources* r = (struct recvResources*)sub->connection->transportResources;
+                    int slot = (sub->base + step) % NCCL_STEPS;
+                    int offset = r->shared ? r->recvMem->offsFifo[slot] : slot * (r->buffSizes[p] / NCCL_STEPS);
+                    ptrs[subCount] = r->buffers[p] + offset;
+                    mhandles[subCount] = r->mhandles[p];
                   }
-                  mhandles[subCount] = resources->mhandles[p];
                   subCount++;
                 }
               }
@@ -1547,9 +1672,9 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
             struct ncclProxySubArgs* sub = subGroup + i;
             int transmittedStepId = sub->transmitted;
             sub->transmitted += args->sliceSteps;
-            ncclProfilerRecordProxyStepEventState(s + i, args, transmittedStepId, ncclProfilerProxyStepRecvGPUWait);
-            pcclAsysProxyProfilingRecord(args, s + i, transmittedStepId, ncclProxyProfileRecvGPUWait);
             if (step < sub->nsteps) {
+              ncclProfilerRecordProxyStepEventState(s + i, args, transmittedStepId, ncclProfilerProxyStepRecvGPUWait);
+              pcclAsysProxyProfilingRecord(args, s + i, transmittedStepId, ncclProxyProfileRecvGPUWait);
               __sync_synchronize();
               struct recvResources* resources = (struct recvResources*) (sub->connection->transportResources);
               volatile uint64_t* recvTail = resources->gdcSync ? resources->gdcSync : &resources->recvMem->tail;
@@ -1601,6 +1726,8 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
 struct ncclTransport netTransport = {
   "NET",
   canConnect,
-  { sendSetup, sendConnect, sendFree, proxySharedInit, sendProxySetup, sendProxyConnect, sendProxyFree, sendProxyProgress, NULL, NULL},
-  { recvSetup, recvConnect, recvFree, proxySharedInit, recvProxySetup, recvProxyConnect, recvProxyFree, recvProxyProgress, NULL, NULL}
+  { sendSetup, sendConnect, sendFree, proxySharedInit, sendProxySetup, sendProxyConnect,
+    sendProxyFree, sendProxyProgress, netProxyRegBuffer, netProxyDeregBuffer},
+  { recvSetup, recvConnect, recvFree, proxySharedInit, recvProxySetup, recvProxyConnect,
+    recvProxyFree, recvProxyProgress, netProxyRegBuffer, netProxyDeregBuffer}
 };

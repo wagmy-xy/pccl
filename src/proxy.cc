@@ -404,6 +404,14 @@ static ncclResult_t ncclProxyOpToArgs(struct ncclProxyOp* op, struct ncclProxyAr
   args->nsubs = subIndex+1;
   sub->sendbuff = op->sendbuff;
   sub->recvbuff = op->recvbuff;
+  sub->reg = op->reg;
+  if (sub->reg) {
+    sub->regBufferReady = false;
+    sub->chunkSize = op->chunkSize;
+    sub->sendMhandle = op->sendMhandle;
+    sub->recvMhandle = op->recvMhandle;
+    sub->ringAlgo = op->ringAlgo;
+  }
   sub->eActivationMask = op->eActivationMask;
   sub->taskEventHandle = op->taskEventHandle;
   sub->rank = op->rank;

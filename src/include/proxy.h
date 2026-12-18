@@ -27,6 +27,15 @@ typedef ncclResult_t (*proxyProgressFunc_t)(struct ncclProxyState*, struct ncclP
 #define NCCL_PROXY_MAX_SUBS MAXCHANNELS
 static_assert(NCCL_MAX_DEV_WORK_P2P_PER_BATCH <= MAXCHANNELS, "Not enough sub space for max work elements");
 
+// Copied into proxy work so graph replays have no mutable ring cursor.
+struct RingAlgorithm {
+  const int* userRanks;
+  size_t count;
+  int nRanks, nChannels, bid;
+  int elemSize, alignment;
+  void* srecvMhandle;
+};
+
 struct ncclProxyOp {
   struct ncclProxyConnection* connection;
   int channelId;
@@ -49,6 +58,10 @@ struct ncclProxyOp {
   ncclComm_t perfComm;
   uint8_t* sendbuff;
   uint8_t* recvbuff;
+  bool reg;
+  void* sendMhandle;
+  void* recvMhandle;
+  struct RingAlgorithm ringAlgo;
 
   // Profiler plugin
   union {
@@ -85,6 +98,10 @@ struct ncclProxySubArgs {
   struct ncclProxyConnection* connection;
   uint8_t* sendbuff;
   uint8_t* recvbuff;
+  bool reg;
+  void* sendMhandle;
+  void* recvMhandle;
+  struct RingAlgorithm ringAlgo;
   int channelId;
   int nsteps;
   ssize_t nbytes;
@@ -100,6 +117,8 @@ struct ncclProxySubArgs {
   uint64_t done;
   uint64_t end;
   void* requests[NCCL_STEPS];
+  bool regBufferReady;
+  int chunkSize;
   uint64_t asyncFlushTicket[NCCL_STEPS]; // async CPU flush: per-step request ticket
   void* profilingEvents[NCCL_STEPS];
 

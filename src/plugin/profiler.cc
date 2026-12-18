@@ -469,6 +469,8 @@ ncclResult_t ncclProfilerStartRecvProxyStepEvent(int s, struct ncclProxyArgs* ar
   int step_ = DIVUP(stepId, args->sliceSteps);
   if (__builtin_expect(ncclProfiler != NULL, 0)) {
     if (sub->eActivationMask & (ncclProfileProxyStep | ncclProfileNetPlugin)) {
+      // A grouped receive can retry the same step before irecv returns a request.
+      if (sub->pHandles[step_%NCCL_STEPS].stepEventHandle) return ncclSuccess;
       ncclProfilerEventDescr_t eDescr = { 0 };
       eDescr.type = ncclProfileProxyStep;
       eDescr.parentObj = sub->opEventHandle;

@@ -203,6 +203,7 @@ struct alignas(16) ncclDevWorkP2p {
   // Header
   struct ncclKernelComm* comm;
   uint8_t sendRegUsed:1, recvRegUsed:1, sendProtoLL:1, recvProtoLL:1, profilerEnabled:1;
+  uint8_t sendNetReg:1, recvNetReg:1;
 
   const void * sendbuff;
   void * recvbuff;
@@ -224,7 +225,7 @@ struct alignas(16) ncclDevWorkColl {
   uint32_t root;
 
   uint8_t nWarps;
-  uint8_t sendRegUsed:1, recvRegUsed:1, redOpArgIsPtr:1;
+  uint8_t sendRegUsed:1, recvRegUsed:1, redOpArgIsPtr:1, netRegUsed:1;
   uint8_t profilerEnabled:1;
   uint8_t startChannelId;
   uint8_t nChannels;
